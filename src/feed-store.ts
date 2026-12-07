@@ -46,6 +46,32 @@ type FeedWriteEnv = WebhookEnv & {
   RSS_FEED_WORKER_KV: Env["RSS_FEED_WORKER_KV"];
 };
 
+const storeLocks = new WeakMap<object, Promise<void>>();
+
+const withStoreLock = async <T>(
+  kv: Env["RSS_FEED_WORKER_KV"],
+  run: () => Promise<T>,
+): Promise<T> => {
+  const previous = storeLocks.get(kv) ?? Promise.resolve();
+  let release!: () => void;
+  const next = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const tail = previous.then(() => {
+    return next;
+  });
+  storeLocks.set(kv, tail);
+  await previous;
+  try {
+    return await run();
+  } finally {
+    release();
+    if (storeLocks.get(kv) === tail) {
+      storeLocks.delete(kv);
+    }
+  }
+};
+
 const nonempty = (value: string | undefined): string | undefined => {
   const trimmed = value?.trim() ?? "";
   return trimmed.length > 0 ? trimmed : undefined;
@@ -96,7 +122,7 @@ const legacySecret = (
   );
 };
 
-export const ensureWebhookMigration = async (
+const ensureWebhookMigrationUnlocked = async (
   env: FeedWriteEnv,
 ): Promise<void> => {
   const marker = await env.RSS_FEED_WORKER_KV.get(WEBHOOK_MIGRATION_KEY);
@@ -120,22 +146,26 @@ export const ensureWebhookMigration = async (
     additions[name] = checked.url;
   }
   if (Object.keys(additions).length > 0) {
-    const latest = await loadWebhookRegistry(env);
-    let changed = false;
     for (const [name, url] of Object.entries(additions)) {
-      if (!latest[name]) {
-        latest[name] = url;
-        changed = true;
+      if (!registry[name]) {
+        registry[name] = url;
       }
     }
-    if (changed) {
-      await writeWebhookRegistry(env, latest);
-    }
+    await writeWebhookRegistry(env, registry);
   }
-  const markerNow = await env.RSS_FEED_WORKER_KV.get(WEBHOOK_MIGRATION_KEY);
-  if (markerNow === null) {
-    await env.RSS_FEED_WORKER_KV.put(WEBHOOK_MIGRATION_KEY, "1");
+  await env.RSS_FEED_WORKER_KV.put(WEBHOOK_MIGRATION_KEY, "1");
+};
+
+export const ensureWebhookMigration = async (
+  env: FeedWriteEnv,
+): Promise<void> => {
+  const marker = await env.RSS_FEED_WORKER_KV.get(WEBHOOK_MIGRATION_KEY);
+  if (marker !== null) {
+    return;
   }
+  await withStoreLock(env.RSS_FEED_WORKER_KV, async () => {
+    await ensureWebhookMigrationUnlocked(env);
+  });
 };
 
 const readWebhookRegistry = (raw: string | null): Record<string, string> => {
@@ -189,6 +219,15 @@ export const listWebhookKeys = async (
   });
 };
 
+const resolveWebhookUrlUnlocked = async (
+  env: FeedWriteEnv,
+  webhookKey: string,
+): Promise<string | undefined> => {
+  await ensureWebhookMigrationUnlocked(env);
+  const registry = await loadWebhookRegistry(env);
+  return nonempty(registry[webhookKey]);
+};
+
 export const resolveWebhookUrl = async (
   env: FeedWriteEnv,
   webhookKey: string,
@@ -211,11 +250,13 @@ export const setWebhook = async (
   if (!checked.ok) {
     return { ok: false, message: checked.message };
   }
-  await ensureWebhookMigration(env);
-  const registry = await loadWebhookRegistry(env);
-  registry[key] = checked.url;
-  await writeWebhookRegistry(env, registry);
-  return { ok: true, webhook: { name: key, hint: checked.hint } };
+  return withStoreLock(env.RSS_FEED_WORKER_KV, async () => {
+    await ensureWebhookMigrationUnlocked(env);
+    const registry = await loadWebhookRegistry(env);
+    registry[key] = checked.url;
+    await writeWebhookRegistry(env, registry);
+    return { ok: true, webhook: { name: key, hint: checked.hint } };
+  });
 };
 
 export const removeWebhook = async (
@@ -223,40 +264,51 @@ export const removeWebhook = async (
   name: string,
 ): Promise<{ ok: true; name: string } | FeedMutationError> => {
   const key = name.trim();
-  await ensureWebhookMigration(env);
-  const registry = await loadWebhookRegistry(env);
-  if (!(key in registry)) {
-    return { ok: false, message: `Webhook「${key}」はありません。` };
-  }
-  const feeds = await loadCatalog(env);
-  const usedBy = feeds
-    .filter((feed) => {
-      return feed.webhookKey === key;
-    })
-    .map((feed) => {
-      return feed.id;
-    });
-  if (usedBy.length > 0) {
-    return {
-      ok: false,
-      message: `Webhook「${key}」は ${usedBy.join(", ")} が使っています。`,
-    };
-  }
-  delete registry[key];
-  await writeWebhookRegistry(env, registry);
-  return { ok: true, name: key };
+  return withStoreLock(env.RSS_FEED_WORKER_KV, async () => {
+    await ensureWebhookMigrationUnlocked(env);
+    const registry = await loadWebhookRegistry(env);
+    if (!(key in registry)) {
+      return { ok: false, message: `Webhook「${key}」はありません。` };
+    }
+    const feeds = await loadCatalogUnlocked(env);
+    const usedBy = feeds
+      .filter((feed) => {
+        return feed.webhookKey === key;
+      })
+      .map((feed) => {
+        return feed.id;
+      });
+    if (usedBy.length > 0) {
+      return {
+        ok: false,
+        message: `Webhook「${key}」は ${usedBy.join(", ")} が使っています。`,
+      };
+    }
+    delete registry[key];
+    await writeWebhookRegistry(env, registry);
+    return { ok: true, name: key };
+  });
 };
 
-const assignWebhook = async (
+type WebhookPlan =
+  | { ok: true; mode: "existing"; key: string }
+  | {
+      ok: true;
+      mode: "store";
+      key: string;
+      url: string;
+      usesFallbackName: boolean;
+    };
+
+const planWebhook = async (
   env: FeedWriteEnv,
   input: { webhookKey?: string; webhookUrl?: string; fallbackName: string },
-): Promise<
-  { ok: true; key: string; urlToStore?: string } | FeedMutationError
-> => {
+): Promise<WebhookPlan | FeedMutationError> => {
   const url = input.webhookUrl?.trim() ?? "";
   const key = input.webhookKey?.trim() ?? "";
   if (url.length > 0) {
-    const name = key.length > 0 ? key : input.fallbackName;
+    const usesFallbackName = key.length === 0;
+    const name = usesFallbackName ? input.fallbackName : key;
     if (!WEBHOOK_KEY.test(name)) {
       return { ok: false, message: "Webhook の名前は英数字、_、- だけです。" };
     }
@@ -264,7 +316,13 @@ const assignWebhook = async (
     if (!checked.ok) {
       return { ok: false, message: checked.message };
     }
-    return { ok: true, key: name, urlToStore: checked.url };
+    return {
+      ok: true,
+      mode: "store",
+      key: name,
+      url: checked.url,
+      usesFallbackName,
+    };
   }
   if (key.length > 0) {
     if (!WEBHOOK_KEY.test(key)) {
@@ -276,16 +334,17 @@ const assignWebhook = async (
         message: `webhookKey「${key}」は登録されていません。`,
       };
     }
-    return { ok: true, key };
+    return { ok: true, mode: "existing", key };
   }
   return { ok: false, message: "webhookKey か webhookUrl が必要です。" };
 };
 
-const storeWebhook = async (
+const storeWebhookUnlocked = async (
   env: FeedWriteEnv,
   key: string,
   url: string,
 ): Promise<void> => {
+  await ensureWebhookMigrationUnlocked(env);
   const registry = await loadWebhookRegistry(env);
   registry[key] = url;
   await writeWebhookRegistry(env, registry);
@@ -337,7 +396,9 @@ const writeCatalog = async (
   await env.RSS_FEED_WORKER_KV.put(CATALOG_KEY, JSON.stringify(feeds));
 };
 
-export const loadCatalog = async (env: FeedWriteEnv): Promise<StoredFeed[]> => {
+const loadCatalogUnlocked = async (
+  env: FeedWriteEnv,
+): Promise<StoredFeed[]> => {
   const raw = await env.RSS_FEED_WORKER_KV.get(CATALOG_KEY);
   if (raw === null) {
     const seeded = defaultCatalog();
@@ -345,6 +406,16 @@ export const loadCatalog = async (env: FeedWriteEnv): Promise<StoredFeed[]> => {
     return seeded;
   }
   return readCatalog(raw);
+};
+
+export const loadCatalog = async (env: FeedWriteEnv): Promise<StoredFeed[]> => {
+  const raw = await env.RSS_FEED_WORKER_KV.get(CATALOG_KEY);
+  if (raw !== null) {
+    return readCatalog(raw);
+  }
+  return withStoreLock(env.RSS_FEED_WORKER_KV, async () => {
+    return loadCatalogUnlocked(env);
+  });
 };
 
 export const getEnabledFeedTargets = async (
@@ -386,9 +457,23 @@ const newFeedId = (): string => {
   }).join("")}`;
 };
 
+const allocateFeedId = (feeds: StoredFeed[]): string => {
+  let id = "";
+  do {
+    id = newFeedId();
+  } while (
+    feeds.some((feed) => {
+      return feed.id === id;
+    })
+  );
+  return id;
+};
+
+type SeenItem = { title: string; link: string; linkHash: string };
+
 const markSeen = async (
   env: FeedWriteEnv,
-  items: Array<{ title: string; link: string; linkHash: string }>,
+  items: SeenItem[],
 ): Promise<number> => {
   for (const item of items) {
     await env.RSS_FEED_WORKER_KV.put(
@@ -398,6 +483,56 @@ const markSeen = async (
     );
   }
   return items.length;
+};
+
+/**
+ * すべてのカタログ書き込みで共通のコミット順序を強制する:
+ * 1) ロック内で最新カタログと Webhook を再読込・再検証する
+ * 2) 既読ハッシュを KV に書き込む（カタログ公開より先）
+ * 3) 新規 Webhook URL があれば KV に保存する
+ * 4) 最後にカタログを上書きする
+ */
+const commitFeedMutation = async (
+  env: FeedWriteEnv,
+  prepare: (feeds: StoredFeed[]) =>
+    | {
+        ok: true;
+        feeds: StoredFeed[];
+        feed: StoredFeed;
+        webhook?: WebhookPlan;
+        itemsToMark: SeenItem[];
+      }
+    | FeedMutationError,
+): Promise<FeedMutation | FeedMutationError> => {
+  return withStoreLock(env.RSS_FEED_WORKER_KV, async () => {
+    const currentFeeds = await loadCatalogUnlocked(env);
+    const prepared = prepare(currentFeeds);
+    if (!prepared.ok) {
+      return prepared;
+    }
+    if (
+      prepared.webhook?.mode === "existing" &&
+      !(await resolveWebhookUrlUnlocked(env, prepared.webhook.key))
+    ) {
+      return {
+        ok: false,
+        message: `webhookKey「${prepared.webhook.key}」は登録されていません。`,
+      };
+    }
+    const marked =
+      prepared.itemsToMark.length > 0
+        ? await markSeen(env, prepared.itemsToMark)
+        : 0;
+    if (prepared.webhook?.mode === "store") {
+      await storeWebhookUnlocked(
+        env,
+        prepared.webhook.key,
+        prepared.webhook.url,
+      );
+    }
+    await writeCatalog(env, prepared.feeds);
+    return { ok: true, feed: toPublicFeed(prepared.feed), marked };
+  });
 };
 
 const loadParsedFeed = async (rssUrl: string, postTitle: string) => {
@@ -448,33 +583,28 @@ export const addFeed = async (
   if (!checked.ok) {
     return checked;
   }
-  const feeds = await loadCatalog(env);
-  let id = input.id?.trim() ?? "";
-  if (id.length === 0) {
-    do {
-      id = newFeedId();
-    } while (
-      feeds.some((feed) => {
-        return feed.id === id;
-      })
-    );
-  } else if (!FEED_ID.test(id)) {
+  const requestedId = input.id?.trim() ?? "";
+  if (requestedId.length > 0 && !FEED_ID.test(requestedId)) {
     return {
       ok: false,
       message: "id は小文字、数字、ハイフンだけです。",
     };
   }
+  const preflightFeeds = await loadCatalog(env);
   if (
-    feeds.some((feed) => {
-      return feed.id === id;
+    requestedId.length > 0 &&
+    preflightFeeds.some((feed) => {
+      return feed.id === requestedId;
     })
   ) {
-    return { ok: false, message: `id「${id}」は既にあります。` };
+    return { ok: false, message: `id「${requestedId}」は既にあります。` };
   }
-  const webhook = await assignWebhook(env, {
+  const tentativeId =
+    requestedId.length > 0 ? requestedId : allocateFeedId(preflightFeeds);
+  const webhook = await planWebhook(env, {
     webhookKey: input.webhookKey,
     webhookUrl: input.webhookUrl,
-    fallbackName: `wh-${id}`,
+    fallbackName: `wh-${tentativeId}`,
   });
   if (!webhook.ok) {
     return webhook;
@@ -483,21 +613,43 @@ export const addFeed = async (
   if (!loaded.ok) {
     return loaded;
   }
-  const feed: StoredFeed = {
-    id,
-    postTitle,
-    rssUrl: checked.url,
-    webhookKey: webhook.key,
-    enabled: input.enabled ?? true,
-  };
-  feeds.push(feed);
-  const marked =
-    (input.markCurrentAsSeen ?? true) ? await markSeen(env, loaded.items) : 0;
-  if (webhook.urlToStore) {
-    await storeWebhook(env, webhook.key, webhook.urlToStore);
-  }
-  await writeCatalog(env, feeds);
-  return { ok: true, feed: toPublicFeed(feed), marked };
+  const itemsToMark = (input.markCurrentAsSeen ?? true) ? loaded.items : [];
+  return commitFeedMutation(env, (feeds) => {
+    let id = requestedId;
+    if (id.length > 0) {
+      if (
+        feeds.some((feed) => {
+          return feed.id === id;
+        })
+      ) {
+        return { ok: false, message: `id「${id}」は既にあります。` };
+      }
+    } else {
+      id = feeds.some((feed) => {
+        return feed.id === tentativeId;
+      })
+        ? allocateFeedId(feeds)
+        : tentativeId;
+    }
+    const resolvedWebhook: WebhookPlan =
+      webhook.mode === "store" && webhook.usesFallbackName
+        ? { ...webhook, key: `wh-${id}` }
+        : webhook;
+    const feed: StoredFeed = {
+      id,
+      postTitle,
+      rssUrl: checked.url,
+      webhookKey: resolvedWebhook.key,
+      enabled: input.enabled ?? true,
+    };
+    return {
+      ok: true,
+      feeds: [...feeds, feed],
+      feed,
+      webhook: resolvedWebhook,
+      itemsToMark,
+    };
+  });
 };
 
 export interface UpdateFeedInput {
@@ -514,15 +666,14 @@ export const updateFeed = async (
   env: FeedWriteEnv,
   input: UpdateFeedInput,
 ): Promise<FeedMutation | FeedMutationError> => {
-  const feeds = await loadCatalog(env);
-  const index = feeds.findIndex((feed) => {
+  const preflightFeeds = await loadCatalog(env);
+  const preflightCurrent = preflightFeeds.find((feed) => {
     return feed.id === input.id;
   });
-  if (index < 0) {
+  if (!preflightCurrent) {
     return { ok: false, message: `id「${input.id}」のフィードはありません。` };
   }
-  const current = feeds[index] as StoredFeed;
-  let postTitle = current.postTitle;
+  let nextTitle: string | undefined;
   if (input.postTitle !== undefined) {
     const normalized = normalizeTitle(input.postTitle);
     if (!normalized) {
@@ -531,67 +682,85 @@ export const updateFeed = async (
         message: "postTitle は 1〜80 文字で、改行は使えません。",
       };
     }
-    postTitle = normalized;
+    nextTitle = normalized;
   }
-  let webhookKey = current.webhookKey;
-  let urlToStore: string | undefined;
+  let webhookPlan: WebhookPlan | undefined;
   if (input.webhookUrl !== undefined || input.webhookKey !== undefined) {
-    const webhook = await assignWebhook(env, {
+    const webhook = await planWebhook(env, {
       webhookKey: input.webhookKey,
       webhookUrl: input.webhookUrl,
-      fallbackName: `wh-${current.id}`,
+      fallbackName: `wh-${preflightCurrent.id}`,
     });
     if (!webhook.ok) {
       return webhook;
     }
-    webhookKey = webhook.key;
-    urlToStore = webhook.urlToStore;
+    webhookPlan = webhook;
   }
-  let rssUrl = current.rssUrl;
-  let loadedItems: Array<{ title: string; link: string; linkHash: string }> =
-    [];
+  let nextRssUrl: string | undefined;
+  let loadedItems: SeenItem[] = [];
   const urlChanged =
-    input.rssUrl !== undefined && input.rssUrl.trim() !== current.rssUrl;
+    input.rssUrl !== undefined &&
+    input.rssUrl.trim() !== preflightCurrent.rssUrl;
   if (urlChanged) {
     const checked = validateFeedUrl(input.rssUrl ?? "");
     if (!checked.ok) {
       return checked;
     }
-    const loaded = await loadParsedFeed(checked.url, postTitle);
+    const loaded = await loadParsedFeed(
+      checked.url,
+      nextTitle ?? preflightCurrent.postTitle,
+    );
     if (!loaded.ok) {
       return loaded;
     }
-    rssUrl = checked.url;
+    nextRssUrl = checked.url;
     loadedItems = loaded.items;
   }
-  const next: StoredFeed = {
-    id: current.id,
-    postTitle,
-    rssUrl,
-    webhookKey,
-    enabled: input.enabled ?? current.enabled,
-  };
-  feeds[index] = next;
-  const shouldMark = urlChanged && (input.markCurrentAsSeen ?? true);
-  const marked = shouldMark ? await markSeen(env, loadedItems) : 0;
-  if (urlToStore) {
-    await storeWebhook(env, webhookKey, urlToStore);
-  }
-  await writeCatalog(env, feeds);
-  return { ok: true, feed: toPublicFeed(next), marked };
+  const itemsToMark =
+    urlChanged && (input.markCurrentAsSeen ?? true) ? loadedItems : [];
+  return commitFeedMutation(env, (feeds) => {
+    const index = feeds.findIndex((feed) => {
+      return feed.id === input.id;
+    });
+    if (index < 0) {
+      return {
+        ok: false,
+        message: `id「${input.id}」のフィードはありません。`,
+      };
+    }
+    const current = feeds[index] as StoredFeed;
+    const next: StoredFeed = {
+      id: current.id,
+      postTitle: nextTitle ?? current.postTitle,
+      rssUrl: nextRssUrl ?? current.rssUrl,
+      webhookKey: webhookPlan?.key ?? current.webhookKey,
+      enabled: input.enabled ?? current.enabled,
+    };
+    const nextFeeds = [...feeds];
+    nextFeeds[index] = next;
+    return {
+      ok: true,
+      feeds: nextFeeds,
+      feed: next,
+      webhook: webhookPlan,
+      itemsToMark,
+    };
+  });
 };
 
 export const removeFeed = async (
   env: FeedWriteEnv,
   id: string,
 ): Promise<{ ok: true; id: string } | FeedMutationError> => {
-  const feeds = await loadCatalog(env);
-  const next = feeds.filter((feed) => {
-    return feed.id !== id;
+  return withStoreLock(env.RSS_FEED_WORKER_KV, async () => {
+    const feeds = await loadCatalogUnlocked(env);
+    const next = feeds.filter((feed) => {
+      return feed.id !== id;
+    });
+    if (next.length === feeds.length) {
+      return { ok: false, message: `id「${id}」のフィードはありません。` };
+    }
+    await writeCatalog(env, next);
+    return { ok: true, id };
   });
-  if (next.length === feeds.length) {
-    return { ok: false, message: `id「${id}」のフィードはありません。` };
-  }
-  await writeCatalog(env, next);
-  return { ok: true, id };
 };
