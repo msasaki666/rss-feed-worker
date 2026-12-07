@@ -457,6 +457,113 @@ function resolveOverrideSpec(
   );
 }
 
+function isLowerAboveVersion(lower: Bound, target: Semver): boolean {
+  const cmp = compareSemver(lower.version, target);
+  return lower.inclusive ? cmp > 0 : cmp >= 0;
+}
+
+function versionSatisfiesRange(version: Semver, range: string): boolean {
+  for (const branch of range.split("||")) {
+    const trimmed = normalizeRangeSpacing(branch);
+    const upper = parseUpperBound(trimmed);
+    const lower = parseLowerBound(trimmed);
+    const okUpper = !upper || !isUpperBelowVersion(upper, version);
+    const okLower = !lower || !isLowerAboveVersion(lower, version);
+    if (okUpper && okLower) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function parentLockPath(lockPath: string): string | null {
+  if (!lockPath) return null;
+  const idx = lockPath.lastIndexOf("/node_modules/");
+  if (idx === -1) return "";
+  return lockPath.slice(0, idx);
+}
+
+function resolveDependencyPath(
+  packages: Record<string, LockfilePackage>,
+  fromLockPath: string,
+  depName: string,
+): string | null {
+  let current: string | null = fromLockPath;
+  while (current !== null) {
+    const candidate = current
+      ? `${current}/node_modules/${depName}`
+      : `node_modules/${depName}`;
+    if (candidate in packages) {
+      return candidate;
+    }
+    current = parentLockPath(current);
+  }
+  return null;
+}
+
+function collectDependencySubtree(
+  packages: Record<string, LockfilePackage>,
+  roots: string[],
+): Set<string> {
+  const visited = new Set<string>();
+  const queue = [...roots];
+  while (queue.length > 0) {
+    const current = queue.shift();
+    if (current === undefined || visited.has(current)) continue;
+    visited.add(current);
+    const meta = packages[current];
+    if (!meta) continue;
+    const depNames = new Set<string>([
+      ...Object.keys(meta.dependencies ?? {}),
+      ...Object.keys(meta.optionalDependencies ?? {}),
+    ]);
+    for (const depName of depNames) {
+      const resolvedPath = resolveDependencyPath(packages, current, depName);
+      if (resolvedPath && !visited.has(resolvedPath)) {
+        queue.push(resolvedPath);
+      }
+    }
+  }
+  return visited;
+}
+
+function matchesOverrideSegment(
+  packages: Record<string, LockfilePackage>,
+  lockPath: string,
+  segment: string,
+): boolean {
+  const { name, range } = parseOverrideKey(segment);
+  if (extractPackageName(lockPath) !== name) {
+    return false;
+  }
+  if (!range) {
+    return true;
+  }
+  const versionRaw = packages[lockPath]?.version;
+  const version = versionRaw ? parseSemver(versionRaw) : null;
+  return version !== null && versionSatisfiesRange(version, range);
+}
+
+function collectScopedOwners(
+  packages: Record<string, LockfilePackage>,
+  scopePath: string[],
+): Set<string> {
+  const [first, ...rest] = scopePath;
+  if (!first) {
+    return new Set(Object.keys(packages));
+  }
+  let currentRoots = Object.keys(packages).filter((lockPath) =>
+    matchesOverrideSegment(packages, lockPath, first),
+  );
+  for (const segment of rest) {
+    const subtree = collectDependencySubtree(packages, currentRoots);
+    currentRoots = [...subtree].filter((lockPath) =>
+      matchesOverrideSegment(packages, lockPath, segment),
+    );
+  }
+  return collectDependencySubtree(packages, currentRoots);
+}
+
 function findDowngradingOverrides(
   pkg: PackageJson,
   lockfile: PackageLock,
@@ -482,28 +589,21 @@ function findDowngradingOverrides(
       continue;
     }
 
-    for (const [lockPath, meta] of Object.entries(packages)) {
-      if (extractPackageName(lockPath) === entry.target && meta.version) {
-        const resolved = parseSemver(meta.version);
-        if (resolved && isUpperBelowVersion(upperBound, resolved)) {
-          violations.push({
-            overridePath,
-            target: entry.target,
-            spec: entry.spec,
-            reason: `pins below lockfile resolved ${lockPath}@${meta.version}`,
-          });
+    const scopedOwners = collectScopedOwners(packages, entry.scopePath);
+    const checkedResolvedPaths = new Set<string>();
+
+    if (entry.scopePath.length === 0) {
+      for (const [lockPath, meta] of Object.entries(packages)) {
+        if (extractPackageName(lockPath) === entry.target && meta.version) {
+          checkedResolvedPaths.add(lockPath);
         }
       }
     }
 
-    const parentKey = entry.scopePath[entry.scopePath.length - 1];
-    const parentFilter = parentKey ? parseOverrideKey(parentKey) : null;
-
-    for (const [lockPath, meta] of Object.entries(packages)) {
+    for (const lockPath of scopedOwners) {
+      const meta = packages[lockPath];
+      if (!meta) continue;
       const ownerName = extractPackageName(lockPath);
-      if (parentFilter && ownerName !== parentFilter.name) {
-        continue;
-      }
       const depGroups =
         lockPath === ""
           ? [meta.dependencies, meta.devDependencies, meta.optionalDependencies]
@@ -512,6 +612,16 @@ function findDowngradingOverrides(
       for (const deps of depGroups) {
         const requiredRange = deps?.[entry.target];
         if (!requiredRange) continue;
+
+        const resolvedDepPath = resolveDependencyPath(
+          packages,
+          lockPath,
+          entry.target,
+        );
+        if (resolvedDepPath) {
+          checkedResolvedPaths.add(resolvedDepPath);
+        }
+
         const requiredLower = parseLowerBound(requiredRange);
         if (requiredLower && isUpperBelowLower(upperBound, requiredLower)) {
           const ownerLabel = ownerName
@@ -524,6 +634,19 @@ function findDowngradingOverrides(
             reason: `downgrades ${ownerLabel} requirement "${requiredRange}"`,
           });
         }
+      }
+    }
+
+    for (const resolvedPath of checkedResolvedPaths) {
+      const versionRaw = packages[resolvedPath]?.version;
+      const resolved = versionRaw ? parseSemver(versionRaw) : null;
+      if (resolved && isUpperBelowVersion(upperBound, resolved)) {
+        violations.push({
+          overridePath,
+          target: entry.target,
+          spec: entry.spec,
+          reason: `pins below lockfile resolved ${resolvedPath}@${versionRaw}`,
+        });
       }
     }
   }
@@ -604,5 +727,54 @@ describe("package.json overrides", () => {
       "undici",
       "wrangler > esbuild",
     ]);
+  });
+
+  it("scopes resolved-version checks to packages covered by the override path", () => {
+    const scopedLock: PackageLock = {
+      packages: {
+        "": {
+          dependencies: {
+            legacy: "^1.0.0",
+            modern: "^2.0.0",
+          },
+        },
+        "node_modules/legacy": {
+          version: "1.0.0",
+          dependencies: { dep: "^1.0.0" },
+        },
+        "node_modules/legacy/node_modules/dep": {
+          version: "1.0.5",
+        },
+        "node_modules/modern": {
+          version: "2.0.0",
+          dependencies: { dep: "^2.0.0" },
+        },
+        "node_modules/dep": {
+          version: "2.1.0",
+        },
+      },
+    };
+
+    const validScopedPkg: PackageJson = {
+      overrides: {
+        legacy: {
+          dep: "1.0.5",
+        },
+      },
+    };
+    expect(findDowngradingOverrides(validScopedPkg, scopedLock)).toEqual([]);
+
+    const downgradingScopedPkg: PackageJson = {
+      overrides: {
+        legacy: {
+          dep: "1.0.4",
+        },
+      },
+    };
+    expect(
+      findDowngradingOverrides(downgradingScopedPkg, scopedLock).map(
+        (v) => v.overridePath,
+      ),
+    ).toEqual(["legacy > dep"]);
   });
 });
