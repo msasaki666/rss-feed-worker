@@ -15,5 +15,41 @@ jobs:
           cache: "npm"
       - run: npm ci
       - run: npx tsc --noEmit
-      - run: npx biome check
+      - name: Check Biome config
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const { spawnSync } = require("node:child_process");
+            const expected = "./node_modules/@biomejs/biome/configuration_schema.json";
+            const cfg = JSON.parse(fs.readFileSync("biome.json", "utf8"));
+            if (cfg.$schema !== expected) {
+              console.error(`biome.json $schema must be "${expected}" (found ${JSON.stringify(cfg.$schema)}). Use the local schema so @biomejs/biome bumps never drift.`);
+              process.exit(1);
+            }
+            if (!fs.existsSync(expected)) {
+              console.error(`Missing ${expected}. Run npm ci first.`);
+              process.exit(1);
+            }
+            const res = spawnSync("./node_modules/.bin/biome", ["check", "--reporter=json"], { encoding: "utf8" });
+            if (res.error) {
+              console.error(res.error.message);
+              process.exit(1);
+            }
+            let report;
+            try {
+              report = JSON.parse(res.stdout);
+            } catch {
+              console.error(res.stderr || res.stdout || "Failed to parse Biome JSON report.");
+              process.exit(1);
+            }
+            const configIssues = (report.diagnostics ?? []).filter((d) => d.category === "deserialize");
+            if (configIssues.length > 0) {
+              for (const d of configIssues) {
+                console.error(`biome.json deserialize diagnostic: ${d.message}`);
+              }
+              console.error("Fix biome.json (e.g. run `npx biome migrate --write` and keep $schema pointing to ./node_modules/@biomejs/biome/configuration_schema.json).");
+              process.exit(1);
+            }
+          '
+      - run: npx biome check --error-on-warnings
       - run: npm test
