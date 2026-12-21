@@ -24,7 +24,17 @@
   "linter": {
     "enabled": true,
     "rules": {
-      "preset": "recommended"
+      "preset": "recommended",
+      "style": {
+        "noRestrictedImports": {
+          "level": "error",
+          "options": {
+            "paths": {
+              "cloudflare:workers": "Use the env parameter passed to the Worker handler instead of importing env from \"cloudflare:workers\" at module load time."
+            }
+          }
+        }
+      }
     }
   },
   "javascript": {

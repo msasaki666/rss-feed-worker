@@ -1,33 +1,42 @@
-import { describe, expect, it, vi } from "vitest";
-
-vi.mock("cloudflare:workers", () => ({
-  env: { ENABLE_HTTP_REQUEST: "true" },
-}));
+import { describe, expect, it } from "vitest";
+import worker from "../src/index";
 
 const ctx = {
   waitUntil: () => {},
   passThroughOnException: () => {},
 } as unknown as ExecutionContext;
 
-const env = {
-  RSS_FEED_WORKER_KV: {},
-  DISCORD_WEBHOOK_URL_IT: "",
-  DISCORD_WEBHOOK_URL_SCIENCE: "",
-  DISCORD_WEBHOOK_URL_NOTEBOOKLM: "",
-  ENABLE_HTTP_REQUEST: "true",
-  ACCESS_TEAM_DOMAIN: "",
-  ACCESS_AUD: "",
-  MCP_ALLOW_UNAUTHENTICATED: "true",
-} as unknown as Env;
+const envWith = (enableHttpRequest: string): Env =>
+  ({
+    RSS_FEED_WORKER_KV: {},
+    DISCORD_WEBHOOK_URL_IT: "",
+    DISCORD_WEBHOOK_URL_SCIENCE: "",
+    DISCORD_WEBHOOK_URL_NOTEBOOKLM: "",
+    ENABLE_HTTP_REQUEST: enableHttpRequest,
+    ACCESS_TEAM_DOMAIN: "",
+    ACCESS_AUD: "",
+    MCP_ALLOW_UNAUTHENTICATED: "true",
+  }) as unknown as Env;
 
 describe("ENABLE_HTTP_REQUEST", () => {
-  it("keeps the scheduled-handler hint and still serves /mcp", async () => {
-    const worker = (await import("../src/index")).default;
+  it("reads ENABLE_HTTP_REQUEST from the per-request env and still serves /mcp", async () => {
     if (!worker.fetch) {
       throw new Error("fetch handler is missing");
     }
 
-    const hint = await worker.fetch(new Request("http://localhost/"), env, ctx);
+    const disabled = await worker.fetch(
+      new Request("http://localhost/"),
+      envWith("false"),
+      ctx,
+    );
+    expect(disabled.status).toBe(200);
+    expect(await disabled.text()).toBe("");
+
+    const hint = await worker.fetch(
+      new Request("http://localhost/"),
+      envWith("true"),
+      ctx,
+    );
     expect(hint.status).toBe(200);
     const hintBody = await hint.text();
     expect(hintBody).toContain("--test-scheduled");
@@ -48,7 +57,7 @@ describe("ENABLE_HTTP_REQUEST", () => {
           params: {},
         }),
       }),
-      env,
+      envWith("true"),
       ctx,
     );
     expect(mcp.status).toBe(200);
