@@ -4,8 +4,6 @@ import * as discord from "../src/discord";
 import * as rss from "../src/rss";
 import { memoryKv } from "./memory-kv";
 
-vi.mock("cloudflare:workers", () => ({ env: {} }));
-
 const ID = "123456789012345678";
 const TOKEN = "ZzDistinctiveWebhookToken9999";
 const WEBHOOK_URL = `https://discord.com/api/webhooks/${ID}/${TOKEN}`;
