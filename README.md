@@ -18,7 +18,6 @@ Cloudflare Workers を使って複数の RSS フィードを監視し、新着�
 - **`src/mcp.ts`**: MCP サーバーとツール
 - **`src/access.ts`**: `Cf-Access-Jwt-Assertion` の検証
 - **`src/rss.ts`** / **`src/discord.ts`**: フィード解析と Webhook 送信
-- **`src/mock.ts`**: テスト用のスタブ
 
 ## MCP サーバー
 
