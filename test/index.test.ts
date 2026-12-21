@@ -5,8 +5,6 @@ import * as rss from "../src/rss";
 import { memoryKv } from "./memory-kv";
 import { IT_WEBHOOK_URL, SCIENCE_WEBHOOK_URL } from "./webhook-fixtures";
 
-vi.mock("cloudflare:workers", () => ({ env: {} }));
-
 describe("processFeed", () => {
   it("sends list to secondary webhook and individual links", async () => {
     const items = [
@@ -306,6 +304,71 @@ describe("processFeed", () => {
     expect(urls).not.toContain("https://wired.jp/feed/rss");
     expect(destinations).toContain(IT_WEBHOOK_URL);
     expect(destinations).not.toContain(SCIENCE_WEBHOOK_URL);
+    vi.restoreAllMocks();
+  });
+
+  it("isolates a failing feed and waits for remaining feeds to finish during scheduled runs", async () => {
+    const bucket = memoryKv();
+    const env = {
+      RSS_FEED_WORKER_KV: bucket.kv,
+      DISCORD_WEBHOOK_URL_IT: IT_WEBHOOK_URL,
+      DISCORD_WEBHOOK_URL_SCIENCE: SCIENCE_WEBHOOK_URL,
+      DISCORD_WEBHOOK_URL_NOTEBOOKLM: "",
+    } as unknown as Env;
+
+    let secondFeedFinished = false;
+    vi.spyOn(rss, "fetchFeed").mockImplementation(async (url: string) => {
+      if (url === "https://b.hatena.ne.jp/hotentry/it.rss") {
+        throw new Error("it feed down");
+      }
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      return new Response("ok", { status: 200 });
+    });
+    vi.spyOn(rss, "parseFeedSafely").mockReturnValue({} as Feed);
+    vi.spyOn(rss, "extractItems").mockResolvedValue([
+      {
+        title: "Science survived",
+        link: "https://example.com/science-survived",
+        linkHash: "hash-science-survived",
+        id: undefined,
+      },
+    ]);
+    const destinations: string[] = [];
+    vi.spyOn(discord, "sendDiscordWebhook").mockImplementation(
+      async (url: string) => {
+        destinations.push(url);
+        secondFeedFinished = true;
+        return new Response(null, { status: 200 });
+      },
+    );
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+
+    const worker = (await import("../src/index")).default;
+    if (!worker.scheduled) {
+      throw new Error("scheduled handler is missing");
+    }
+    await worker.scheduled(
+      {
+        cron: "0 23 * * *",
+        scheduledTime: Date.now(),
+        noRetry: () => {},
+      } as ScheduledController,
+      env,
+      {
+        waitUntil: () => {},
+        passThroughOnException: () => {},
+      } as unknown as ExecutionContext,
+    );
+
+    expect(secondFeedFinished).toBe(true);
+    expect(destinations).toEqual([SCIENCE_WEBHOOK_URL]);
+    expect(bucket.store.has("hash-science-survived")).toBe(true);
+    expect(errorSpy).toHaveBeenCalledWith(
+      "Failed to process feed はてブ IT:",
+      expect.any(Error),
+    );
+    expect(logSpy).toHaveBeenCalledWith("trigger fired at 0 23 * * *");
     vi.restoreAllMocks();
   });
 });

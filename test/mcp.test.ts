@@ -17,8 +17,6 @@ const MIGRATION_KEYS = new Set([
   "feed:v1:webhooks-migrated",
 ]);
 
-vi.mock("cloudflare:workers", () => ({ env: {} }));
-
 const ctx = {
   waitUntil: () => {},
   passThroughOnException: () => {},

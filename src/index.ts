@@ -15,16 +15,15 @@
  * Learn more at https://developers.cloudflare.com/workers/
  */
 
-import { env } from "cloudflare:workers";
 import { processFeed } from "./feed-processor";
 import { getEnabledFeedTargets } from "./feed-store";
 import { handleMcpRequest } from "./mcp";
 
 export { processFeed };
 
-const handleFetch = async (
-  req: Request<unknown, IncomingRequestCfProperties<unknown>>,
-) => {
+type WorkerRequest = Request<unknown, IncomingRequestCfProperties<unknown>>;
+
+const handleFetch = async (req: WorkerRequest) => {
   const url = new URL(req.url);
   url.pathname = "/__scheduled";
   url.searchParams.append("cron", "* * * * *");
@@ -38,24 +37,26 @@ const handleScheduled = async (
   env: Env,
   _ctx: ExecutionContext,
 ): Promise<void> => {
+  let targets: Awaited<ReturnType<typeof getEnabledFeedTargets>>;
   try {
-    await Promise.all(
-      (await getEnabledFeedTargets(env)).map(async (target) => {
-        await processFeed(target, env);
-      }),
-    );
+    targets = await getEnabledFeedTargets(env);
   } catch (error) {
-    return console.error(error);
+    console.error("Failed to load enabled feeds:", error);
+    return;
+  }
+
+  for (const target of targets) {
+    try {
+      await processFeed(target, env);
+    } catch (error) {
+      console.error(`Failed to process feed ${target.postTitle}:`, error);
+    }
   }
   console.log(`trigger fired at ${event.cron}`);
 };
 
-type WorkerRequest = Request<unknown, IncomingRequestCfProperties<unknown>>;
-
-const routeFetch = (
-  legacy: (req: WorkerRequest) => Promise<Response> | Response,
-) => {
-  return async (
+const exportable: ExportedHandler<Env> = {
+  fetch: async (
     req: WorkerRequest,
     requestEnv: Env,
     ctx: ExecutionContext,
@@ -64,21 +65,12 @@ const routeFetch = (
     if (url.pathname === "/mcp") {
       return handleMcpRequest(req, requestEnv, ctx);
     }
-    return legacy(req);
-  };
+    if (requestEnv.ENABLE_HTTP_REQUEST === "true") {
+      return handleFetch(req);
+    }
+    return new Response("", { status: 200, statusText: "OK" });
+  },
+  scheduled: handleScheduled,
 };
-
-const exportable: ExportedHandler<Env> =
-  env.ENABLE_HTTP_REQUEST === "true"
-    ? {
-        fetch: routeFetch(handleFetch),
-        scheduled: handleScheduled,
-      }
-    : {
-        fetch: routeFetch(async () => {
-          return new Response("", { status: 200, statusText: "OK" });
-        }),
-        scheduled: handleScheduled,
-      };
 
 export default exportable;
