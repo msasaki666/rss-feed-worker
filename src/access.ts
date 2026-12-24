@@ -12,8 +12,7 @@ export interface AccessJwtEnv {
 }
 
 export type AccessGate =
-  | { enabled: false }
-  | { enabled: true; teamDomain: string; audience: string };
+  { enabled: false } | { enabled: true; teamDomain: string; audience: string };
 
 export class AccessConfigError extends Error {
   constructor(message: string) {
