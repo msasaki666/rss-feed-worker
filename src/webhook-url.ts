@@ -1,6 +1,5 @@
 export type WebhookCheck =
-  | { ok: true; url: string; hint: string }
-  | { ok: false; message: string };
+  { ok: true; url: string; hint: string } | { ok: false; message: string };
 
 const HOSTS = new Set([
   "discord.com",
